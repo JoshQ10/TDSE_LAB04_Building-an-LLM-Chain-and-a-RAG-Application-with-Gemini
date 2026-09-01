@@ -30,7 +30,7 @@ flowchart LR
     C --> D[Gemini embeddings\nmodels/gemini-embedding-001]
     D --> E[(Chroma\nlocal vector store)]
     E --> F[Retrieval\ntop-k similarity search]
-    F --> G[Gemini response\ngemini-2.5-flash]
+    F --> G[Gemini response\ngemini-3.5-flash-lite]
     G --> H[Answer + cited sources]
 ```
 
@@ -72,12 +72,12 @@ Defined in `.env` (see `.env.example`, never commit real values):
 | Variable | Purpose | Default used in this lab |
 |---|---|---|
 | `GOOGLE_API_KEY` | Gemini Developer API key | — (required, no default) |
-| `GEMINI_CHAT_MODEL` | Gemini chat model for generation | `gemini-2.5-flash` |
+| `GEMINI_CHAT_MODEL` | Gemini chat model for generation | `gemini-3.5-flash-lite` |
 | `GEMINI_EMBEDDING_MODEL` | Gemini embedding model | `models/gemini-embedding-001` |
 
 ## Models used
 
-- **Chat / generation:** `gemini-2.5-flash` (Gemini Developer API free tier).
+- **Chat / generation:** `gemini-3.5-flash-lite` (Gemini Developer API free tier).
 - **Embeddings:** `models/gemini-embedding-001`.
 
 Both are configurable via environment variables without touching the notebook code.
@@ -89,6 +89,7 @@ Both are configurable via environment variables without touching the notebook co
 - **Metadata-first loading:** `title`, `url`, and `source_id` are attached to every `Document` at load time (before splitting), so they propagate to every chunk and every retrieval result can be traced to its source.
 - **Strict grounding prompt:** the chain's prompt explicitly instructs Gemini to answer only from the retrieved context, to name what is missing rather than guess when context is insufficient, and to cite `source_id`s — this is what makes the "unanswerable" evaluation case behave correctly instead of hallucinating.
 - **Agent as a thin wrapper over the same retriever:** the agent reuses the exact same `retriever` as the chain (via `create_retriever_tool`), so any behavioral difference between the two architectures comes from *when/how* retrieval is invoked, not from a different knowledge base.
+- **Batched, throttled embedding:** the Gemini Developer API free tier limits embedding calls to roughly 100 requests per minute; the notebook inserts chunks into Chroma in batches of 90 with a pause between batches instead of embedding the whole collection in one call, so it runs reliably on the free tier.
 
 ## Evaluation
 
@@ -96,31 +97,33 @@ Three questions were run through both architectures (see Section 5 of the notebo
 
 | Question | Retrieved source | Result | Grounded? | Observation |
 |---|---|---|---|---|
-| What is the name of the Gemini embedding model recommended for text, and what task types does it support? | `gemini-embeddings` | _fill in after running the notebook_ | | |
-| How should I choose the chunk size and top-k for a Chroma-backed RAG chain built with LangChain and Gemini? | `langchain-rag`, `chroma-intro` | _fill in after running the notebook_ | | |
-| What is the pricing difference between Pinecone and Weaviate for a production vector database? | _(none expected)_ | _fill in after running the notebook_ | | |
+| What is the name of the Gemini embedding model recommended for text, and what task types does it support? | `gemini-models`, `gemini-embeddings` | Chain named `gemini-embedding-001` but didn't enumerate task types. Agent named the model and listed all 8 task types (`SEMANTIC_SIMILARITY`, `CLASSIFICATION`, etc.). | Yes (content-wise) | Clear case: correct info retrieved and used; the agent's answer was more complete, but every task type was tagged with a placeholder `[source_id: none]`. |
+| How should I choose the chunk size and top-k for a Chroma-backed RAG chain built with LangChain and Gemini? | `langchain-rag` | Both correctly reported the example values in the docs (`chunk_size=1000`, `chunk_overlap=200`, `k=4`) while explicitly noting the example uses `InMemoryVectorStore`, not Chroma. | Partially | Ambiguous case handled well: both reused the closest available evidence and were explicit about what it did *not* cover. |
+| What is the pricing difference between Pinecone and Weaviate for a production vector database? | none relevant (retrieval still returns its top-k anyway) | Both explicitly stated the documentation contains no pricing information for Pinecone or Weaviate. | Yes (correctly refused) | Unanswerable case handled correctly: the strict "use only the context" instruction prevented hallucination in both architectures. |
 
-> Run `notebooks/rag_application.ipynb` end to end with a valid `GOOGLE_API_KEY`, inspect `eval_df` (retrieved chunks + both answers), and replace the placeholders above with the actual results.
+**One case where retrieval worked well:** the "unanswerable" question — the retriever has no notion of "no match" and still returns top-k chunks, but the grounding instruction in the prompt made both the chain and the agent correctly refuse to answer rather than fabricate a comparison.
 
-**One case where retrieval worked well:** _fill in after running._
-**One failure / limitation:** _fill in after running._
-**One possible improvement:** _fill in after running._
+**One failure / limitation:** the RAG agent's tool (`create_retriever_tool`) returns only `page_content` to the model, not the `title`/`url`/`source_id` metadata attached at load time. As a result the agent's citations are unreliable (a placeholder `[source_id: none]`, a page title, or no citation at all), while the chain — which manually formats `[source_id=...]` into the context string — cites correctly every time.
+
+**One possible improvement:** pass a custom `document_prompt` to `create_retriever_tool` so its returned string includes `source_id`/`url` per chunk, the same way `format_docs` does for the chain — this would make the agent's citations as reliable as the chain's without changing its decision-making behavior.
 
 ## RAG chain vs. RAG agent — comparison
 
-Run in the notebook on the same question ("What embedding model does the Gemini API provide for text, and what is it called?"):
+Run on the same question ("What embedding model does the Gemini API provide for text, and what is it called?"):
 
-- **Did both retrieve information?** _fill in after running._
-- **Did they use the same sources?** _fill in after running._
-- **Did they produce similarly grounded answers?** _fill in after running._
-- **Which architecture is simpler / more appropriate for this use case?** _fill in after running._
+- **Did both retrieve information?** Yes. The chain always retrieves (it's a fixed pipeline); the agent chose to call the retrieval tool once before answering.
+- **Did they use the same sources?** Functionally yes — both answers describe the same two models (`gemini-embedding-001`, `gemini-embedding-2`) from the `gemini-embeddings` page. Only the chain actually states this (`Source_id: gemini-embeddings`); the agent's answer carries no citation at all, for the metadata-loss reason described above.
+- **Did they produce similarly grounded answers?** Content-wise yes; citation-wise no — the chain is reliably source-attributable, the agent is not (with the current tool setup).
+- **Which architecture is simpler / more appropriate for this use case?** The two-step chain: it always costs exactly one retrieval + one generation call and is reliably source-attributable. The agent's tool-calling loop used between 1 and 5 calls per question in testing — more flexible, but unpredictable in cost/latency, and weaker at citing sources. That flexibility would pay off for non-retrieval or multi-hop questions; for a single, narrow, always-retrieve knowledge base like this one, it isn't needed.
 
 ## Limitations and possible improvements
 
 - **Live web loading:** sources are fetched over HTTP at notebook run time (`WebBaseLoader`), so results depend on the pages being reachable and unchanged; a production version would cache raw HTML in `data/` for reproducibility.
 - **Thin source content:** the Chroma introduction page is a short landing page, so it contributes few, broad chunks compared to the two Gemini API pages — retrieval for Chroma-specific questions is weaker than for embeddings/model questions.
 - **No re-ranking:** retrieval is plain cosine similarity top-k with no re-ranking or hybrid (keyword + vector) search, which can miss chunks that are relevant but lexically/semantically distant from the question.
-- **Possible improvement:** add a re-ranking step (e.g. cross-encoder or an LLM-based re-ranker) after the initial similarity search, and/or expand the collection with a few more pages (e.g. Chroma's "Getting Started" and LangChain's retriever concepts page) to reduce the thin-source imbalance.
+- **Agent citations are unreliable** (see Evaluation above): `create_retriever_tool` drops chunk metadata, so the agent cannot consistently name its sources the way the chain does.
+- **Free-tier model availability changes quickly:** `gemini-2.5-flash` and `gemini-2.5-flash-lite` both returned `404 (no longer available to new users)` on this key, and the newer `gemini-3.6-flash` allows only ~20 generation requests/day on the free tier — this project settled on `gemini-3.5-flash-lite`, which has a much higher free daily quota; check current availability if you fork this project later.
+- **Possible improvements:** (1) pass a custom `document_prompt` to `create_retriever_tool` to fix agent citations; (2) add a re-ranking step (e.g. cross-encoder) after similarity search; (3) expand the collection with a few more pages (e.g. Chroma's "Getting Started") to reduce the thin-source imbalance.
 
 ## Repository structure
 
