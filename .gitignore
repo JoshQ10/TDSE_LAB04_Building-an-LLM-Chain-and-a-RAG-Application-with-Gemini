@@ -1,0 +1,21 @@
+# Environment variables
+.env
+
+# Chroma local vector database (recreated by running the notebook)
+data/chroma_db/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+*.egg-info/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
+Thumbs.db
